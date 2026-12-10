@@ -9,6 +9,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File, remove_file},
     io::{self, Write, copy},
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
 };
 use tabld::{
@@ -50,6 +51,14 @@ enum Commands {
         // Include All Unaligned Roots (incl. those Out of Namespace)
         #[arg(short = 'a', long = "all-unaligned")]
         incl_all_unaligned: bool,
+        
+        // Directory where result TSVs are written
+        #[arg(short = 'r', long = "results-dir", value_name = "dir", default_value = "results")]
+        results_dir: String,
+
+        // Directory containing downloaded ontologies
+        #[arg(short = 'c', long = "cache-dir", value_name = "dir", default_value = "cache")]
+        cache_dir: String,
     },
     // Creates per-ontology alignment reports
     Report {},
@@ -253,6 +262,7 @@ fn check_class_alignment(
     class_wtr: &mut Writer<File>,
     analysis_wtr: &mut Writer<File>,
     roots_wtr: &mut Writer<File>,
+    unparseable_wtr: &mut Writer<File>,
     ulo_subjects: &Vec<&Subject>,
     incl_all_unaligned: bool,
 ) -> Result<(), String> {
@@ -261,7 +271,7 @@ fn check_class_alignment(
     let iri_flag = format!("/{}_", ont_string.to_lowercase()).to_string();
     eprintln!("Analyzing classes in {ont_string}");
 
-    let rdfxml_input = match std::fs::read_to_string(ont_path) {
+    let rdfxml_input = match std::fs::read_to_string(&ont_path) {
         Ok(string) => string,
         Err(err) => {
             return Err(format!("Could not read {ont_string}: {err:?}"));
@@ -278,10 +288,35 @@ fn check_class_alignment(
         unaligned_roots: BTreeMap::new(),
     };
     let mut preferred_roots: BTreeSet<String> = BTreeSet::new();
-    let graph = rdfxml::read(&rdfxml_input).expect("Read from string");
+    //let graph = rdfxml::read(&rdfxml_input).expect("Read from string");
     // todo: should move files to unparseable/ automatically when tabld cannot read them
     // but tabld currently panics when it can't read the rdfxml in a file
     // so that change is pending different error handling in tabld
+    
+    // Pending the change in tabld, catch unparsable errors, write them to a new file,
+    // and continue processing.
+    let parse_result = panic::catch_unwind(AssertUnwindSafe(|| rdfxml::read(&rdfxml_input)));
+    let parse_error = match parse_result {
+        Ok(Ok(graph)) => Ok(graph),
+        Ok(Err(err)) => Err(format!("{err:?}")),
+        Err(payload) => Err(payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "Unknown panic while parsing RDF/XML".to_string())),
+    };
+    let graph = match parse_error {
+        Ok(graph) => graph,
+        Err(msg) => {
+            eprintln!("Could not parse {ont_string}: {msg}");
+            // QuoteStyle::Never: strip tabs/newlines so the row stays intact
+            let clean = msg.replace(['\t', '\n', '\r'], " ");
+            unparseable_wtr
+                .write_record([&ont_string, &ont_path.display().to_string(), &clean])
+                .map_err(|e| e.to_string())?;
+            return Ok(()); // skip this ontology, continue with the rest
+        }
+    };
     let graph: IndexedMemoryGraph = graph.into();
 
     for subject in graph.subjects() {
@@ -498,6 +533,7 @@ fn generate_class_tsv(
     class_tsv_path: &str,
     analysis_tsv_path: &str,
     roots_tsv_path: &str,
+    unparseable_tsv_path: &str,
 ) {
     let rdfxml_input = std::fs::read_to_string(ulo_path).expect("Read from file");
     let graph = rdfxml::read(&rdfxml_input).expect("Read from string");
@@ -523,7 +559,16 @@ fn generate_class_tsv(
             "Highest In-Namespace Ancestor Label",
         ])
         .unwrap();
-
+    
+    let mut unparseable_wtr = csv::WriterBuilder::new()
+        .delimiter(b'\t')
+        .quote_style(csv::QuoteStyle::Never)
+        .from_path(unparseable_tsv_path)
+        .unwrap();
+    unparseable_wtr
+        .write_record(["Ontology", "File Path", "Error"])
+        .unwrap();
+    
     let mut analysis_wtr = csv::WriterBuilder::new()
         .delimiter(b'\t')
         .quote_style(csv::QuoteStyle::Never)
@@ -580,6 +625,7 @@ fn generate_class_tsv(
             &mut class_wtr,
             &mut analysis_wtr,
             &mut roots_wtr,
+            &mut unparseable_wtr,
             &ulo_subjects,
             incl_all_unaligned,
         )
@@ -736,19 +782,23 @@ fn report(analysis_tsv_path: &str, roots_tsv_path: &str) -> Result<(), Box<dyn s
 }
 
 fn main() {
-    let cache_dir = "cache".to_string();
+    let cli = Cli::parse();
+    let (cache_dir, results_dir) = match &cli.command {
+        Commands::Analyze { cache_dir, results_dir, .. } => (cache_dir.clone(), results_dir.clone()),
+        _ => ("cache".to_string(), "results".to_string()),
+    };
     let unparseable_dir = "unparseable".to_string();
-    let results_dir = "results".to_string();
     let class_tsv_path = format!("{}/all_classes.tsv", results_dir);
     let analysis_tsv_path = format!("{}/alignment_analysis.tsv", results_dir);
     let roots_tsv_path = format!("{}/unaligned_roots.tsv", results_dir);
+    let unparseable_tsv_path = format!("{}/unparseable_ontologies.tsv", results_dir);
     for dir in [&cache_dir, &unparseable_dir, &results_dir] {
         if !Path::new(&dir).exists() {
-            fs::create_dir(&dir).expect(&format!("Failed to create {}", &dir));
+            fs::create_dir_all(&dir).expect(&format!("Failed to create {}", &dir));
             eprintln!("Created directory: {}", &dir);
         }
     }
-    let cli = Cli::parse();
+    
     match &cli.command {
         Commands::Download { lazy, test_length } => {
             let summary_path = format!("{}/download_summary.tsv", &results_dir);
@@ -764,6 +814,8 @@ fn main() {
             ulo_path,
             ulo_iri,
             incl_all_unaligned,
+            cache_dir,
+            ..
         } => {
             let (ulo, ulo_filename) = match ulo_path {
                 Some(path) => {
@@ -802,6 +854,7 @@ fn main() {
                 &class_tsv_path,
                 &analysis_tsv_path,
                 &roots_tsv_path,
+                &unparseable_tsv_path,
             );
         }
         Commands::Report {} => {
